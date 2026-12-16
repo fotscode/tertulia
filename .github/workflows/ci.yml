@@ -1,0 +1,29 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y gawk jq shellcheck
+      - name: Shell syntax and shellcheck
+        run: |
+          bash -n bin/meet install.sh
+          shellcheck -S warning bin/meet install.sh
+      - name: Python and JavaScript parse
+        run: |
+          python3 -m py_compile meet-tabs/host.py
+          node --check meet-tabs/extension/background.js
+          jq -e . meet-tabs/extension/manifest.json > /dev/null
+      - name: Help and version run, and write nothing
+        run: |
+          bin/meet --version
+          bin/meet help
+          bin/meet record -h
+          test ! -e "$HOME/meetings"

@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "meet tabs",
+  "version": "1.2",
+  "description": "Tells the local meet recorder when a Zoom/Meet/Teams meeting tab is open, and who is in it. Local only, no network.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAneqc1bA9WzndBDiDYqtzFIZmFQNSLYrrbcSbLL9nAz4od7KMwnrV3UAHOEqYUEMvNd5l6MsoUf0/aL4PC3aosYqkQr0lFDRFxiKkNuxV1JDj4NQ5mFsohl507js5rDyBCy7rzWWGJE6vVTJilTTEXE4FT+c7fpKEdjhvGPTg3qA4Jo75mDXfmXrU+qsf6sH83o69ukLjus5ru6KriZKJ6rQpg4puApHUwPty7/x2gHELOZDeSa4Ck7XetjcW6zUnxT8R1c1lIfgsA4Q92PHP4fs4znJ9sNHBAsrVPb1P+4Vqb2h3Quqnqg7toXK5pkywS+vLmmLzfTWkBGkbjvUhKwIDAQAB",
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://*.zoom.us/*",
+    "https://meet.google.com/*",
+    "https://teams.microsoft.com/*",
+    "https://teams.cloud.microsoft/*",
+    "https://teams.live.com/*"
+  ]
+}

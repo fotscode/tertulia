@@ -1,0 +1,768 @@
+#!/usr/bin/env bash
+# meet, the tertulia command: record a call (mic + call audio), transcribe it locally as Me/Them, write notes with Claude.
+#   meet record <title> [--with "Ana, Juan"] [--agenda "..."]
+#                                           record now; Ctrl+C or `meet stop` ends it
+#   meet stop                               stop the current recording
+#   meet watch                              beta: auto-record Zoom / Meet / Teams calls
+#   meet review [meeting] ["what's wrong"]  fix a summary (default: folder I'm in, else latest); learns CORRECTIONS.md
+#   meet summarize [-f] [meeting]           write a missing summary (default: the folder I'm in, else the latest
+#                                           without one); -f rewrites an existing one
+#   meet compact [meeting…]                 merge meetings into one (no args: pick them with fzf)
+#   meet kill [-y]                          kill every running meet (recordings, watch) and what it started
+#   meet tail                               follow the live transcript of the current recording
+#   meet doctor                             check that the tools meet uses are installed
+#   meet --version
+# Settings: environment variables, or NAME=value lines in ~/.config/meet/config (the environment wins).
+#   MEET_DIR=~/meetings    where meetings are kept
+#   MEET_WHISPER_BIN       whisper.cpp's whisper-cli (default: the one on PATH, else ~/.local/opt/whisper.cpp/build/bin/)
+#   MEET_WHISPER_MODEL     ggml model file (default: ~/.local/opt/whisper.cpp/models/ggml-large-v3-turbo.bin)
+#   MEET_LANG=es           spoken language (default: auto-detect)
+#   MEET_CONTEXT=work      glossary <MEET_DIR>/.context/<name>.txt (default: default.txt)
+#   MEET_LIVE=0            transcribe in one pass after the call, not while it runs; MEET_CHUNK=30: seconds per live chunk
+#   MEET_SUMMARY=none      no summary (nothing is sent to Claude); MEET_MODEL=opus: Claude model for summaries
+#   MEET_GRACE=120         seconds without a call before `meet watch` stops a recording it started
+# <MEET_DIR>/CORRECTIONS.md: known transcript mistakes, people, terms; read by every summary and review.
+# <MEET_DIR>/.me: my display names in calls, one per line (left out of participants: I am "Me").
+# Each meeting gets a folder <MEET_DIR>/<date>_<time>_<title>/:
+#   notes.md (type your notes here during the call), transcript.txt, summary.md, audio.opus (L=me, R=them), meta.json,
+#   participants.txt (names the meet-tabs extension saw in the call)
+set -euo pipefail
+VERSION=0.1.0
+
+# Settings file: NAME=value lines, MEET_* names only, never run as shell code. A variable already set wins.
+load_config() {
+  local conf=${XDG_CONFIG_HOME:-$HOME/.config}/meet/config line k v
+  [[ -r $conf ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*(MEET_[A-Z_]+)=(.*)$ ]] || continue
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    [[ -z ${!k+set} ]] || continue
+    v=${v%"${v##*[![:space:]]}"}                                     # trailing spaces
+    if [[ $v == \"*\" || $v == \'*\' ]]; then v=${v:1:-1}; fi        # optional quotes
+    printf -v "$k" '%s' "$v"
+  done < "$conf"
+}
+load_config
+home_path() { local p=${1/#\~\//"$HOME"/}; [[ $p == /* ]] || p=$PWD/$p; echo "${p%/}"; }   # "~/x" or relative → absolute
+
+M=$(home_path "${MEET_DIR:-$HOME/meetings}")
+WBIN=${MEET_WHISPER_BIN:-$(command -v whisper-cli || echo "$HOME/.local/opt/whisper.cpp/build/bin/whisper-cli")}
+WMODEL=${MEET_WHISPER_MODEL:-$HOME/.local/opt/whisper.cpp/models/ggml-large-v3-turbo.bin}
+WBIN=${WBIN/#\~\//"$HOME"/} WMODEL=${WMODEL/#\~\//"$HOME"/}
+CALLS=${XDG_RUNTIME_DIR:-$HOME/.cache}/meet/browser-calls            # reports from meet-tabs/host.py
+STATE=$M/.recording        # "<pid> <manual|auto> <dir>" of the running recording (the folder last: it may hold spaces)
+CORR=$M/CORRECTIONS.md
+lang=${MEET_LANG:-auto}
+summary=${MEET_SUMMARY:-claude}
+live=${MEET_LIVE:-1}
+chunk_s=${MEET_CHUNK:-30}
+model=${MEET_MODEL:-sonnet}
+context=${MEET_CONTEXT:-default}
+
+# Creates the meetings folder and its corrections file; not run for help, --version or doctor.
+init_store() {
+  mkdir -p "$M"
+  [[ -e $CORR ]] || cat > "$CORR" <<'EOF'
+# Meeting transcript corrections
+
+Read by `meet` before every summary and by `meet review`, which also proposes new lines here.
+One fact per line. The right-hand side of each "→" is also given to whisper as a spelling hint.
+
+## Mishearings (heard → meant)
+<!-- - Jason → JSON -->
+
+## People (name, role, how they appear in transcripts)
+
+## Terms and context
+
+## From reviews
+EOF
+}
+
+secs_since() { gawk -v a="${1/,/.}" -v b="${EPOCHREALTIME/,/.}" 'BEGIN { printf "%.1f", b - a }'; }   # "," in some locales
+slug() { iconv -f utf-8 -t ascii//TRANSLIT <<<"$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-40; }
+notify() { notify-send -a meet "$@" 2>/dev/null || true; }
+tilde() { echo "${1/#$HOME/\~}"; }
+corrections() { sed '/^<!--.*-->$/d' "$CORR"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+die() { echo "meet: $*" >&2; exit 1; }
+# need <tool> <what for>: stop with a clear message when a tool is missing
+need() { have "$1" || die "$1 not found (needed $2). \`meet doctor\` lists everything meet uses."; }
+need_whisper() {
+  have "$WBIN" || die "whisper-cli not found ($(tilde "$WBIN")): build whisper.cpp and set MEET_WHISPER_BIN; see the README."
+  [[ -s $WMODEL ]] || die "whisper model not found ($(tilde "$WMODEL")): download one and set MEET_WHISPER_MODEL; see the README."
+}
+need_recorder() { need ffmpeg "to record"; need ffprobe "to record"; need jq "everywhere"; need gawk "to read transcripts"; need_whisper; }
+
+# Meeting folders, newest first, one per line.
+meetings() ( shopt -s nullglob; found=("$M"/2*/); ((${#found[@]})) || exit 0; printf '%s\n' "${found[@]%/}" | sort -r )
+
+# claude -p with no tools, MCP, skills or settings: keeps the prompt to our input (~7k tokens of overhead, not ~34k).
+# stderr goes to a file, so claude has no handle on the terminal (it once left Enter not working for later prompts).
+ask_claude() {   # $1 = instructions, stdin = material → claude's JSON on stdout
+  local err rc=0
+  err=$(mktemp)
+  claude -p --output-format json --no-session-persistence --model "$model" \
+    --tools= --disable-slash-commands --strict-mcp-config --setting-sources= "$1" 2>"$err" || rc=$?
+  ((rc == 0)) || cat "$err" >&2
+  rm -f "$err"
+  return "$rc"
+}
+
+# y/n and text prompts: first put the terminal back to normal (line mode, Enter = newline, kitty keyboard mode off)
+tty_reset() { [[ -t 0 ]] || return 0; stty sane 2>/dev/null || true; printf '\e[<u' >/dev/tty 2>/dev/null || true; }
+ask() { tty_reset; read -r "${@:2}" -p "$1" REPLY; }   # ask "prompt " [read options] → $REPLY
+usage_json() {   # claude's JSON → {models, duration_s, cost_usd, input_tokens, output_tokens}; null when there is none
+  [[ -n ${1:-} ]] || { echo null; return 0; }
+  jq '{models: (.modelUsage // {} | keys), duration_s: ((.duration_ms // 0) / 1000), cost_usd: (.total_cost_usd // 0),
+    input_tokens: ((.usage.input_tokens // 0) + (.usage.cache_creation_input_tokens // 0) + (.usage.cache_read_input_tokens // 0)),
+    output_tokens: (.usage.output_tokens // 0)}' <<<"$1" 2>/dev/null || echo null
+}
+cost_line() {
+  jq -r 'if . == null then "no usage data"
+    else "\(.duration_s)s, \(.input_tokens) in / \(.output_tokens) out tokens, $\(.cost_usd * 1000 | round / 1000)" end' <<<"$1"
+}
+
+# Is pid $1 a running meet? Pid files (.recording, .busy) outlive a crash or power cut, and the pid can then belong
+# to another program: it counts only when it is a bash running a script with this one's name.
+meet_pid() {
+  local a=() x
+  [[ ${1:-} =~ ^[0-9]+$ && -r /proc/$1/cmdline ]] || return 1
+  mapfile -d '' -t a < "/proc/$1/cmdline" 2>/dev/null || return 1
+  [[ ${a[0]:-} =~ (^|/)bash$ ]] || return 1
+  for x in "${a[@]:1}"; do [[ ${x##*/} != "${0##*/}" ]] || return 0; done
+  return 1
+}
+
+recording() {   # prints the state line if a recording is alive
+  local pid
+  [[ -e $STATE ]] || return 1
+  read -r pid _ < "$STATE"
+  meet_pid "$pid" && cat "$STATE" || { rm -f "$STATE"; return 1; }
+}
+
+# The user stopped a recording ($1 = its mode): `meet watch` must not record the same call again until it ends.
+# Marked only while a call is on (an auto recording means one is), so stopping a recording of something else
+# doesn't hide the next call.
+dismiss_call() { if [[ $1 == auto ]] || call_title >/dev/null 2>&1; then touch "$M/.dismissed"; fi; }
+
+stop_recording() {   # $1 = user|watch
+  local pid dir mode
+  read -r pid mode dir < <(recording) || { echo "Not recording."; return 1; }
+  [[ $1 != user ]] || dismiss_call "$mode"
+  kill -TERM "$pid"   # not INT: a script started in the background ignores SIGINT
+  echo "Stopping $(tilde "$dir")"
+}
+
+# Prints a title if a meeting app is using the mic, else fails. Browsers don't say which tab holds the mic, so a
+# browser counts only with a meeting tab: reported by the meet-tabs extension (~/.local/share/meet-tabs), or
+# visible as a window title. Teams pages are open all day, so a Teams tab must be playing audio or titled as a call.
+# The extension's reports: one file per browser instance; only fresh ones count (it resends every 30 s).
+fresh_reports() { LC_ALL=C find "$CALLS" -name '*.json' -mmin -1.5 2>/dev/null || true; }   # C: "1.5" is "1,5" in some locales
+browser_call() {   # $1 = any: every reported meeting tab counts, also a silent Teams tab without a call-like title
+  local fresh any=false
+  [[ ${1:-} != any ]] || any=true
+  mapfile -t fresh < <(fresh_reports); ((${#fresh[@]})) || return 1
+  jq -ers --argjson any "$any" '[.[].calls[]
+    | select($any or .app != "Teams" or .audible or (.title | test("meeting|call|reuni|llamada"; "i")))
+    | if .title == "" then .app else .title end] | first // empty' "${fresh[@]}" 2>/dev/null
+}
+# Names visible in the meeting tabs of fresh reports, one per line; the user's own name as "self<TAB>name".
+browser_participants() {
+  local fresh
+  mapfile -t fresh < <(fresh_reports); ((${#fresh[@]})) || return 0
+  jq -rs '[.[].calls[] | select(.app != "Teams" or .audible or (.title | test("meeting|call|reuni|llamada"; "i")))]
+    | (map(.self // "" | select(. != "") | "self\t\(.)") | unique[]), (map(.names // [] | .[]) | unique[])' "${fresh[@]}" 2>/dev/null
+}
+
+# Names, one per line → tidy spaces (apps pad some with double or non-breaking spaces), drop mine
+# (<MEET_DIR>/.me, one name per line, plus $self_name from Meet) and repeats, ignoring case.
+clean_names() {
+  local me
+  me=$({ grep -v '^#' "$M/.me" 2>/dev/null || true; echo "${self_name:-}"; } | tr '\n' '\t')
+  sed 's/\xc2\xa0/ /g; s/[[:space:]]\+/ /g; s/^ //; s/ $//' |
+    awk -v me="$me" 'BEGIN { n = split(tolower(me), a, "\t"); for (i = 1; i <= n; i++) if (a[i] != "") mine[a[i]] = 1 }
+      NF && !(tolower($0) in mine) && !seen[tolower($0)]++'
+}
+
+# Who was in the meeting whose folder I'm in: `--with` from notes.md plus the names the extension saw, minus me; comma-separated.
+participants_of() {
+  { sed -n 's/^- with: *//p' notes.md 2>/dev/null | tr ',' '\n'; cat participants.txt 2>/dev/null || true; } |
+    clean_names | paste -sd, - | sed 's/,/, /g'
+}
+
+# Pids of the browser instances using the mic or playing audio, as a JSON array (a stream belongs to the browser's
+# audio-service child, so parents are included).
+audio_pids() {
+  local pids
+  pids=$({ pactl -f json list source-outputs; pactl -f json list sink-inputs; } 2>/dev/null |
+    jq -r '.[].properties["application.process.id"] // empty' | sort -u | paste -sd, -)
+  { [[ -z $pids ]] || ps -o pid=,ppid= -p "$pids" || true; } | jq -Rsc '[scan("\\d+") | tonumber] | unique'
+}
+# Window titles: Hyprland only for now; elsewhere the extension (or native Zoom) is what detects calls.
+# A Teams app window counts when titled as a call or when its own browser instance has live audio: a named
+# meeting's title is just "Calendar | <name> | Microsoft Teams".
+window_call() {
+  have hyprctl || return 1
+  hyprctl clients -j 2>/dev/null | jq -er --argjson live "$(audio_pids)" '
+    [ (.[] | select(.class | test("zoom\\.us|meet\\.google"; "i")) | .title),
+      (.[] | select(.title | test("^Meet [-–] |Zoom Meeting"; "i")) | .title),
+      (.[] | select(.class | test("teams"; "i"))
+           | select((.title | test("meeting|call|reuni|llamada"; "i")) or (.pid as $p | $live | index($p) != null)) | .title) ]
+    | first // empty'
+}
+BROWSERS='brave|chrom|firefox|teams|msedge|vivaldi|opera'   # how the binaries of browsers (and Teams apps) start
+call_title() {   # $1 = ongoing: the call `meet watch` is already recording, which is held to a looser rule
+  local mic title on_mic=0
+  mic=$(pactl -f json list source-outputs 2>/dev/null | jq -r '.[].properties["application.process.binary"] // empty') || return 1
+  if grep -qi '^zoom' <<<"$mic"; then echo "Zoom meeting"; return; fi
+  # Meet drops the mic while you're muted, so a browser playing audio counts too (the meeting tab/window is still needed)
+  if grep -qiE "^($BROWSERS)" <<<"$mic"; then on_mic=1
+  else
+    pactl -f json list sink-inputs 2>/dev/null | jq -r '.[].properties["application.process.binary"] // empty' |
+      grep -qiE "^($BROWSERS)" || return 1
+  fi
+  # A Teams tab is silent while only I talk (presenting): once recording, the browser holding the mic with any
+  # meeting tab reported keeps the call on. Starting a recording still needs the strict rule.
+  title=$(browser_call || { [[ ${1:-} == ongoing ]] && ((on_mic)) && browser_call any; } || window_call) || return 1
+  jq -rn --arg t "$title" '$t | sub("^\\(\\d+\\) "; "") | sub("^((Chat|Calendar|Calendario|Meeting compact view) \\| )+"; "")
+    | sub(" [|-] (Microsoft Teams|Brave)$"; "") | if . == "" then "Call" else . end'
+}
+
+watch_calls() {
+  local grace=${MEET_GRACE:-120} quiet=0 seen=0 title ongoing
+  need pactl "to see which apps use the mic"; need_recorder
+  pactl -f json list source-outputs >/dev/null 2>&1 ||
+    die "\`pactl -f json\` failed: is PulseAudio or pipewire-pulse running, and is pactl version 16 or newer?"
+  have hyprctl || echo "No hyprctl: browser calls are detected only through the meet-tabs extension (native Zoom works without it)."
+  echo "Watching for Zoom / Meet / Teams calls (Ctrl+C to quit; also stops a recording it started)…"
+  trap '[[ $(recording | cut -d" " -f2) == auto ]] && stop_recording watch; exit 0' INT TERM
+  rm -f "$M/.dismissed"   # left by a recording stopped while watch wasn't running
+  while :; do
+    ongoing=""; [[ $(recording | cut -d' ' -f2) != auto ]] || ongoing=ongoing
+    if title=$(call_title "$ongoing"); then
+      quiet=0 seen=$((seen + 1))
+      # 2 checks in a row (~10 s), so a notification sound in an open Teams tab doesn't start a recording
+      if ((seen >= 2)) && ! recording >/dev/null && [[ ! -e $M/.dismissed ]]; then
+        echo "$(date +%T) call detected: $title"
+        notify "Recording meeting" "$title — \`meet stop\` to stop"
+        setsid "$0" record --auto "$title" >>"$M/.watch.log" 2>&1 </dev/null &
+      fi
+    else
+      # the call is over after $grace seconds without it (one failed check is only a pause in the audio):
+      # then the recording watch started stops, and a call the user dismissed may be recorded again
+      seen=0 quiet=$((quiet + 5))
+      if ((quiet >= grace)); then
+        quiet=0
+        rm -f "$M/.dismissed"
+        if [[ -n $ongoing ]]; then stop_recording watch || true; fi
+      fi
+    fi
+    sleep 5
+  done
+}
+
+# A folder is busy from the start of its recording until its transcript and summary are written.
+busy_dir() { [[ -e $1/.busy ]] && meet_pid "$(cat "$1/.busy" 2>/dev/null)"; }
+
+# The meeting folder the shell is in (or under), if any.
+here_meeting() {
+  local p=${PWD#"$M"/}
+  [[ $PWD == "$M"/2* ]] || return 1
+  echo "$M/${p%%/*}"
+}
+
+# The meeting folder I'm in, else the latest finished one; or the one whose name contains $1.
+find_meeting() {
+  local d
+  if [[ -z ${1:-} ]] && d=$(here_meeting) && ! busy_dir "$d" && [[ -s $d/transcript.txt ]]; then echo "$d"; return; fi
+  while IFS= read -r d; do
+    { busy_dir "$d" || [[ ! -s $d/transcript.txt ]]; } && continue
+    [[ -z ${1:-} || $(basename "$d") == *"$1"* ]] && { echo "$d"; return; }
+  done < <(meetings)
+  return 1
+}
+
+review() {
+  local dir="" feedback out result fixes n usage
+  need claude "to rewrite the summary"; need jq "everywhere"
+  # args: [meeting] [feedback…]; a first arg without spaces that matches a folder name picks the meeting
+  if (($#)) && [[ $1 != *" "* ]] && dir=$(find_meeting "$1"); then shift; fi
+  [[ -n $dir ]] || dir=$(find_meeting) || { echo "No finished meeting found."; return 1; }
+  feedback="$*"
+  echo "Reviewing $(tilde "$dir")"
+  if [[ -z $feedback && -t 0 ]]; then
+    ask "What's wrong? (Enter = just re-apply CORRECTIONS.md) " -e; feedback=$REPLY
+  fi
+  cd "$dir"
+  echo "Rewriting the summary…"
+  out=$({
+    echo "<corrections>"; corrections; echo "</corrections>"
+    [[ -f notes.md ]] && { echo "<my_notes>"; cat notes.md; echo "</my_notes>"; }
+    echo "<participants>$(participants_of)</participants>"
+    [[ -f summary.md ]] && { echo "<summary>"; cat summary.md; echo "</summary>"; }
+    echo "<transcript>"; cat transcript.txt; echo "</transcript>"
+    echo "<feedback>${feedback:-(none: apply <corrections> and fix transcript errors you are sure of)}</feedback>"
+  } | ask_claude "You fix my notes of a meeting. In the transcript 'Me' is me, 'Them' the others, '?' unclear; it is machine-transcribed and has mishearings. <participants> is who the meeting app showed in the call (may be incomplete). Apply my <feedback> and <corrections>, re-check the summary against the transcript, and keep my <my_notes> points. Keep the summary's language and structure (summary, decisions, action items, open questions); if there is no <summary>, write one. Reply with exactly two blocks and nothing else: <summary>the full corrected summary in Markdown</summary> then <corrections>new lines for my corrections file that would help future meetings: '- heard → meant' for mishearings, or '- fact' for people and terms; only general, reusable ones not already in <corrections>; empty if none</corrections>") ||
+    { echo "Claude failed (see above); summary.md is unchanged."; return 1; }
+  result=$(jq -r '.result // empty' <<<"$out")
+  usage=$(usage_json "$out")
+  fixes=$(sed -n '/<corrections>/,/<\/corrections>/p' <<<"$result" | sed 's/<\/*corrections>//g' | grep -E '^\s*- ' || true)
+  result=$(sed -n '/<summary>/,/<\/summary>/p' <<<"$result" | sed 's/<\/*summary>//g')
+  [[ -n $result ]] || { echo "Claude's reply had no <summary> block; summary.md unchanged."; return 1; }
+
+  n=1; while [[ -e summary.v$n.md ]]; do n=$((n + 1)); done
+  [[ -f summary.md ]] && mv summary.md "summary.v$n.md"
+  printf '%s\n' "$result" > summary.md
+  printf '## %s\n%s\n\n' "$(date '+%F %H:%M')" "${feedback:-(re-applied CORRECTIONS.md)}" >> review.md
+  [[ -s meta.json ]] || echo '{}' > meta.json
+  jq --arg at "$(date -Iseconds)" --arg feedback "$feedback" --argjson usage "$usage" \
+    '.reviews += [{at: $at, feedback: $feedback} + $usage]' meta.json > meta.json.tmp && mv meta.json.tmp meta.json
+  echo "Updated $(tilde "$dir")/summary.md (previous: summary.v$n.md) · $(cost_line "$usage")"
+
+  [[ -n $fixes ]] || return 0
+  echo; echo "Proposed lines for $(tilde "$CORR"):"; echo "$fixes"
+  local ans=n
+  [[ -t 0 ]] && ask "Add them? [Y/n] " && ans=${REPLY:-y}
+  if [[ $ans == [yY]* ]]; then
+    grep -q '^## From reviews' "$CORR" || printf '\n## From reviews\n' >> "$CORR"
+    printf '%s\n' "$fixes" >> "$CORR"
+    echo "Added. Edit $(tilde "$CORR") to move or reword them."
+  else
+    printf '%s\n' "$fixes" > corrections.proposed.md
+    echo "Not added; saved to $(tilde "$dir")/corrections.proposed.md"
+  fi
+}
+
+# whisper spelling hints: the context glossary + the "meant" side of CORRECTIONS.md
+whisper_hints() {
+  local p=""
+  [[ -f $M/.context/$context.txt ]] && p=$(grep -v '^#' "$M/.context/$context.txt" | tr '\n' ' ')
+  p+=" $(corrections | { grep -oP '^\s*[-*]\s.*?→\s*\K[^,;(]+' || true; } | tr '\n' ',' | sed 's/,$//')"
+  tr -s ' ' <<<"$p" | sed 's/^ //; s/ $//'
+}
+popts=()
+
+# whisper on a stereo file (L = my mic, R = the call) → "[hh:mm:ss] Me|Them|?: text", times shifted by $2 seconds.
+# A folder whose transcript is known to be incomplete keeps a .chunks folder: `meet summarize` then redoes it.
+transcribe() {
+  local f=$1 tmp="" rc=0
+  if [[ $f != *.wav ]]; then   # whisper reads only wav
+    tmp=.decoded.wav; ffmpeg -nostdin -y -v error -i "$f" -ar 16000 "$tmp" || { rm -f "$tmp"; return 1; }; f=$tmp
+  fi
+  "$WBIN" -m "$WMODEL" -f "$f" -l "$lang" -di "${popts[@]}" 2>>whisper.log |
+    gawk -v off="$2" '
+      match($0, /^\[([0-9]+):([0-9]+):([0-9]+)\.[0-9]+ --> [^]]*\] *(\(speaker ([^)]*)\))? *(.*)$/, m) {
+        if (m[6] == "" || m[6] ~ /^[[(].*[])]$/) next      # [BLANK_AUDIO], (música)…
+        t = off + m[1] * 3600 + m[2] * 60 + m[3]
+        who = m[5] == "0" ? "Me" : m[5] == "1" ? "Them" : "?"
+        printf "[%02d:%02d:%02d] %s: %s\n", t / 3600, t % 3600 / 60, t % 60, who, m[6]
+      }' || rc=$?
+  [[ -z $tmp ]] || rm -f "$tmp"
+  return "$rc"   # whisper's failure is the caller's to handle: a partial transcript must not pass for a whole one
+}
+
+# audio.wav → audio.opus (24 kbps: ~11 MB/h instead of ~230; keeps L/R apart, so Me/Them still work on re-transcription)
+compress_audio() {
+  [[ -s audio.wav ]] || return 0
+  ffmpeg -nostdin -y -v error -i audio.wav -c:a libopus -b:a 24k -application voip .audio.opus &&
+    mv .audio.opus audio.opus && rm audio.wav
+}
+
+
+# In a meeting folder: transcript + notes.md → summary.md; prints usage JSON. Fails without touching summary.md
+# when Claude is missing, errors out or returns nothing.
+summarize_here() {
+  local out="" hints
+  have claude || { echo "claude not found: no summary written." >&2; return 1; }
+  hints=$(whisper_hints)
+  out=$({
+    echo "<corrections>"; corrections; echo "</corrections>"
+    echo "<my_notes>"; cat notes.md 2>/dev/null; echo "</my_notes>"
+    echo "<participants>$(participants_of)</participants>"
+    [[ -n $hints ]] && echo "<glossary>$hints</glossary>"
+    echo "<transcript>"; cat transcript.txt; echo "</transcript>"
+  } | ask_claude "Write my personal notes of this meeting. In the transcript, 'Me' is me (my mic), 'Them' is everyone else on the call, '?' is unclear. <participants> is who the meeting app showed in the call (may be incomplete). It is machine-transcribed: <corrections> lists known mishearings, people and terms, so read the transcript through it. <my_notes> has the meeting info and what I typed during the call: treat my points as what mattered most and keep them. Use <glossary> for the spelling of names and terms. Write in the transcript's language: participants (one line: who was there or spoke, as far as you can tell), summary, decisions, action items (who/what/when, mine first), open questions.") || return 1
+  jq -r '.result // empty' <<<"$out" > .summary.tmp 2>/dev/null || true
+  [[ -s .summary.tmp ]] || { rm -f .summary.tmp; echo "Claude returned no summary." >&2; return 1; }
+  mv .summary.tmp summary.md
+  usage_json "$out"
+}
+
+summarize_cmd() {   # [-f] [meeting]; no meeting: the folder I'm in, else the latest one without a summary
+  local dir="" d usage hints audio force=0 name="" v prev=""
+  need claude "to write the summary"; need jq "everywhere"
+  for d in "$@"; do [[ $d == -f || $d == --force ]] && force=1 || name=$d; done
+  if [[ -z $name ]] && d=$(here_meeting); then dir=$d
+  else
+    while IFS= read -r d; do
+      if [[ -n $name ]]; then [[ $(basename "$d") == *"$name"* ]] && { dir=$d; break; }
+      elif ! busy_dir "$d" && [[ ! -s $d/summary.md ]]; then dir=$d; break; fi
+    done < <(meetings)
+  fi
+  [[ -n $dir ]] || { [[ -n $name ]] && echo "No meeting matches \"$name\"." || echo "Every meeting has a summary (\`meet summarize -f <meeting>\` rewrites one)."; return 1; }
+  busy_dir "$dir" && { echo "$(tilde "$dir") is still recording or finishing; it gets its summary when done."; return 1; }
+  if [[ -s $dir/summary.md ]] && ((!force)); then
+    echo "$(tilde "$dir") already has a summary: \`meet summarize -f\` rewrites it (keeps the old one), \`meet review\` fixes it."
+    return 0
+  fi
+  cd "$dir"
+  if [[ -d .chunks || ! -s transcript.txt ]]; then   # cut off mid-recording or whisper failed: the transcript may be incomplete
+    audio=$(audio_of . | sed 's|^\./||') || true
+    [[ -n $audio ]] || { echo "No audio in $(tilde "$dir")."; return 1; }
+    need ffmpeg "to read the audio"; need gawk "to read transcripts"; need_whisper
+    echo "The transcript is incomplete: transcribing the whole audio…"
+    hints=$(whisper_hints); [[ -n $hints ]] && popts=(--prompt "$hints")
+    transcribe "$audio" 0 > transcript.txt.tmp ||
+      { rm -f transcript.txt.tmp; echo "whisper failed (see $(tilde "$dir")/whisper.log): the transcript is unchanged."; return 1; }
+    mv transcript.txt.tmp transcript.txt
+    rm -rf .chunks
+  fi
+  [[ -s transcript.txt ]] || { echo "Transcript is empty: nothing to summarize."; return 1; }
+  if [[ -s summary.md ]]; then
+    v=1; while [[ -e summary.v$v.md ]]; do v=$((v + 1)); done
+    mv summary.md "summary.v$v.md"; prev=summary.v$v.md
+  fi
+  echo "Summarizing $(tilde "$dir")…"
+  usage=$(summarize_here) || {
+    [[ -z $prev ]] || mv "$prev" summary.md
+    echo "No summary written: Claude failed (see above)."; return 1; }
+  [[ -z $prev ]] || echo "Previous summary kept as $prev"
+  [[ -s meta.json ]] || jq -n --arg title "$(sed -n '1s/^# //p' notes.md 2>/dev/null)" '{title: $title}' > meta.json
+  jq --argjson s "$usage" '.summary = $s' meta.json > meta.json.tmp && mv meta.json.tmp meta.json
+  compress_audio
+  echo "Done: $(tilde "$dir")/summary.md · $(cost_line "$usage")"
+}
+
+audio_of() { local f; for f in "$1"/audio.opus "$1"/audio.wav; do [[ -s $f ]] && { echo "$f"; return; }; done; return 1; }
+
+meeting_line() {   # "<folder> · 1m16s · 130 words · title" for pickers
+  local d=$1 a w t
+  a=$(jq -r '.audio_s // empty' "$d/meta.json" 2>/dev/null || true)
+  w=$(jq -r '.transcript_words // empty' "$d/meta.json" 2>/dev/null || true)
+  t=$(sed -n '1s/^# //p' "$d/notes.md" 2>/dev/null || true)
+  printf '%s · %s · %s words · %s\n' "$(basename "$d")" "${a:+$((a / 60))m$((a % 60))s}" "${w:-?}" "${t:-$(jq -r '.title // .name // ""' "$d/meta.json" 2>/dev/null)}"
+}
+
+# Merges meetings (oldest first) into the oldest one's folder; the others move to <MEET_DIR>/.merged/.
+compact_cmd() {
+  local dirs=() d a i=0 off=0 dur target inputs=() filt="" usage metas=()
+  need ffmpeg "to join the audio"; need ffprobe "to join the audio"; need jq "everywhere"; need gawk "to read transcripts"
+  if (($#)); then
+    for a in "$@"; do
+      d=$(meetings | gawk -F/ -v a="$a" 'index($NF, a) && !n++')   # the newest folder whose name contains $a
+      [[ -n $d ]] || { echo "No meeting matches \"$a\"."; return 1; }
+      dirs+=("$d")
+    done
+  else
+    [[ -t 0 ]] || { echo "meet compact: name the meetings, e.g. \`meet compact 1223 1225\`"; return 1; }
+    need fzf "to pick meetings; or name them: \`meet compact 1223 1225\`"
+    mapfile -t dirs < <(meetings | while IFS= read -r d; do busy_dir "$d" || meeting_line "$d"; done |
+      fzf --multi --prompt "meetings to merge> " --header "Tab: mark · Enter: merge marked · Esc: cancel" |
+      while IFS= read -r a; do echo "$M/${a%% *}"; done)
+  fi
+  mapfile -t dirs < <(printf '%s\n' "${dirs[@]}" | sort -u)
+  ((${#dirs[@]} >= 2)) || { echo "Pick at least 2 meetings."; return 1; }
+  for d in "${dirs[@]}"; do
+    busy_dir "$d" && { echo "$(tilde "$d") is still recording or finishing."; return 1; }
+    audio_of "$d" >/dev/null || { echo "$(tilde "$d") has no audio."; return 1; }
+  done
+  target=${dirs[0]}
+  echo "Merge into $(tilde "$target"):"; for d in "${dirs[@]}"; do echo "  $(meeting_line "$d")"; done
+  echo "The others move to $(tilde "$M/.merged")/."
+  if [[ -t 0 ]]; then ask "Go? [y/N] "; [[ $REPLY == [yY]* ]] || { echo "Cancelled."; return 1; }; fi
+
+  local work; work=$(mktemp -d "$M/.compact.XXXX")
+  : > "$work/transcript.txt"; cp "$target/notes.md" "$work/notes.md" 2>/dev/null || echo "# $(basename "$target")" > "$work/notes.md"
+  for d in "${dirs[@]}"; do
+    a=$(audio_of "$d")
+    inputs+=(-i "$a"); filt+="[$i:a]aformat=sample_rates=16000:channel_layouts=stereo[a$i];"
+    dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$a")
+    if ((i > 0)); then
+      printf '[%02d:%02d:%02d] --- part %d (recorded %s) ---\n' $((off / 3600)) $((off % 3600 / 60)) $((off % 60)) $((i + 1)) \
+        "$(jq -r '.started_at // empty' "$d/meta.json" 2>/dev/null | cut -c12-19)" >> "$work/transcript.txt"
+      # the part's own notes, minus the template header
+      if [[ -f $d/notes.md ]] && sed '1,/^## My notes/d' "$d/notes.md" | grep -q '[^[:space:]]'; then
+        { echo; echo "## My notes (part $((i + 1)))"; sed '1,/^## My notes/d' "$d/notes.md"; } >> "$work/notes.md"
+      fi
+    fi
+    gawk -v off="$off" 'match($0, /^\[([0-9]+):([0-9]+):([0-9]+)\] (.*)$/, m) {
+        t = off + m[1] * 3600 + m[2] * 60 + m[3]; printf "[%02d:%02d:%02d] %s\n", t / 3600, t % 3600 / 60, t % 60, m[4]; next }
+      { print }' "$d/transcript.txt" >> "$work/transcript.txt"
+    off=$((off + ${dur%.*})); i=$((i + 1))
+  done
+  echo "Joining audio…"
+  for ((a = 0; a < i; a++)); do filt+="[a$a]"; done
+  ffmpeg -nostdin -y -v error "${inputs[@]}" -filter_complex "${filt}concat=n=$i:v=0:a=1" \
+    -c:a libopus -b:a 24k -application voip "$work/audio.opus"
+  for d in "${dirs[@]}"; do if [[ -s $d/meta.json ]]; then metas+=("$d/meta.json"); fi; done
+  jq -s --argjson audio_s "$off" --argjson words "$(sed 's/^\[[^]]*\] [^:]*: //' "$work/transcript.txt" | wc -w)" \
+    --argjson parts "$(for d in "${dirs[@]}"; do basename "$d"; done | jq -R . | jq -s .)" \
+    '(.[0] // {}) + {audio_s: $audio_s, transcript_words: $words, merged_from: $parts} | del(.summary, .reviews)' \
+    "${metas[@]}" < /dev/null > "$work/meta.json"
+  cat "${dirs[@]/%//participants.txt}" 2>/dev/null | gawk 'NF && !seen[$0]++' > "$work/participants.txt" || true
+  [[ -s $work/participants.txt ]] || rm -f "$work/participants.txt"
+
+  echo "Summarizing the merged meeting…"
+  usage=$(cd "$work" && summarize_here) ||
+    { usage=null; echo "No summary: Claude failed (see above). The merge goes on; \`meet summarize\` writes it later."; }
+  jq --argjson s "$usage" '.summary = $s' "$work/meta.json" > "$work/m.tmp" && mv "$work/m.tmp" "$work/meta.json"
+
+  mkdir -p "$M/.merged"
+  for d in "${dirs[@]}"; do mv "$d" "$M/.merged/"; done
+  mv "$work" "$target"
+  if [[ $usage == null ]]; then echo "Done: $(tilde "$target") (no summary yet)"
+  else echo "Done: $(tilde "$target")/summary.md · $(cost_line "$usage")"; fi
+  echo "Originals: $(tilde "$M/.merged")/$(basename "${dirs[0]}") …"
+}
+
+# Kills every meet process except this one (and its own subshells), plus their children: ffmpeg, whisper, claude…
+kill_cmd() {
+  local roots=() all=() queue=() kids=() p d left=() self pid sh script cmd
+  # only processes running this script ("bash /…/meet …"), never shells that merely mention it; not `meet kill` itself.
+  # ps shows the path the script was started with (often a symlink in ~/.local/bin), so compare what both resolve to.
+  self=$(realpath "$0")
+  while read -r pid sh script cmd _; do
+    [[ $pid != "$$" && $sh =~ (^|/)bash$ && -n $script && $cmd != kill ]] || continue
+    [[ $script == /* ]] || script=/proc/$pid/cwd/$script
+    if [[ $(realpath -q "$script" 2>/dev/null) == "$self" ]]; then roots+=("$pid"); fi
+  done < <(ps -eo pid=,args=)
+  ((${#roots[@]})) || { echo "No meet running."; rm -f "$STATE"; return 0; }
+  queue=("${roots[@]}")
+  while ((${#queue[@]})); do
+    p=${queue[0]}; queue=("${queue[@]:1}"); all+=("$p")
+    mapfile -t kids < <(pgrep -P "$p" || true); queue+=("${kids[@]}")
+  done
+  mapfile -t all < <(printf '%s\n' "${all[@]}" | sort -un)
+  echo "Running:"; ps -o pid=,etime=,args= -p "$(IFS=,; echo "${all[*]}")" | cut -c1-110 | sed 's/^/  /'
+  if [[ ${1:-} != -y && -t 0 ]]; then ask "Kill all of them? [y/N] "; [[ $REPLY == [yY]* ]] || { echo "Cancelled."; return 1; }; fi
+  kill -KILL "${roots[@]}" 2>/dev/null || true    # first the scripts, so they can't go on to transcribe/summarize
+  for p in "${all[@]}"; do kill -TERM "$p" 2>/dev/null || true; done   # ffmpeg closes audio.wav cleanly on TERM
+  sleep 2
+  for p in "${all[@]}"; do kill -0 "$p" 2>/dev/null && left+=("$p"); done
+  ((${#left[@]})) && kill -KILL "${left[@]}" 2>/dev/null || true
+  rm -f "$STATE" "$M/.dismissed"
+  echo "Killed ${#all[@]} process(es)."
+  while IFS= read -r d; do
+    rm -f "$d/.busy"
+    [[ -s $d/summary.md ]] || echo "  no summary: $(basename "$d") → \`meet summarize $(basename "$d" | cut -d_ -f2)\`"
+  done < <(meetings)
+}
+
+tail_cmd() {
+  local pid dir
+  read -r pid _ dir < <(recording) || { echo "Not recording."; return 1; }
+  [[ -d $dir/.chunks ]] || { echo "Live transcript is off (MEET_LIVE=0): it is written after the call."; return 1; }
+  echo "Following $(tilde "$dir")/transcript.txt (Ctrl+C to quit; ends with the recording)"
+  tail -n 20 -F --pid="$pid" "$dir/transcript.txt" 2>/dev/null
+}
+
+# Says what is installed and what each tool is for; fails when something recording needs is missing.
+doctor_cmd() {
+  local bad=0 out n
+  row() { printf '  %-7s %-12s %s\n' "$1" "$2" "$3"; }
+  chk() {   # chk required|optional <tool> <what for>
+    if have "$2"; then row ok "$2" "$3"
+    elif [[ $1 == required ]]; then row MISSING "$2" "$3"; bad=1
+    else row - "$2" "not found: $3"; fi
+  }
+  echo "meet $VERSION · meetings in $(tilde "$M")"
+  echo "Record and transcribe (required):"
+  if ((BASH_VERSINFO[0] >= 5)); then row ok bash "$BASH_VERSION"; else row MISSING bash "5 or newer is needed; this is $BASH_VERSION"; bad=1; fi
+  chk required gawk "reads whisper's output (plain awk is not enough)"
+  chk required jq "reads and writes JSON"
+  chk required ffmpeg "records the mic and the call audio"
+  chk required ffprobe "measures recordings (comes with ffmpeg)"
+  if have ffmpeg; then
+    out=$(ffmpeg -hide_banner -devices 2>/dev/null || true)
+    if grep -Eq '^ *D[E ]? +pulse ' <<<"$out"; then row ok "ffmpeg pulse" "can record from PulseAudio / PipeWire"
+    else row MISSING "ffmpeg pulse" "this ffmpeg was built without PulseAudio input"; bad=1; fi
+    out=$(ffmpeg -hide_banner -encoders 2>/dev/null || true)
+    if grep -q libopus <<<"$out"; then row ok "ffmpeg opus" "compresses recordings"
+    else row MISSING "ffmpeg opus" "this ffmpeg was built without libopus"; bad=1; fi
+  fi
+  if grep -qP '\d' <<<1 2>/dev/null; then row ok "grep -P" "GNU grep with Perl regexes"
+  else row MISSING "grep -P" "GNU grep with Perl regexes is needed"; bad=1; fi
+  if have "$WBIN"; then row ok whisper-cli "$(tilde "$WBIN")"
+  else row MISSING whisper-cli "not at $(tilde "$WBIN"): build whisper.cpp, set MEET_WHISPER_BIN"; bad=1; fi
+  if [[ -s $WMODEL ]]; then row ok model "$(tilde "$WMODEL")"
+  else row MISSING model "not at $(tilde "$WMODEL"): download one, set MEET_WHISPER_MODEL"; bad=1; fi
+  echo "Optional:"
+  chk optional claude "summaries and \`meet review\` (Claude Code CLI)"
+  chk optional fzf "the picker of \`meet compact\`"
+  chk optional notify-send "desktop notifications"
+  if ! have pactl; then row - pactl "not found: \`meet watch\` needs it"
+  elif pactl -f json list source-outputs >/dev/null 2>&1; then row ok pactl "\`meet watch\` can see which apps use the mic"
+  else row - pactl "\`pactl -f json\` fails: no sound server running, or pactl older than 16 (\`meet watch\` needs it)"; fi
+  chk optional hyprctl "\`meet watch\` reads window titles (Hyprland); without it, the browser extension does the job"
+  n=$(fresh_reports | wc -l)
+  if ((n > 0)); then row ok meet-tabs "$n browser(s) reporting their meeting tabs"
+  else row - meet-tabs "no browser is reporting: extension not loaded (see the README), or no browser open"; fi
+  if ((bad)); then echo "Something required is missing: the README says how to install it."; return 1; fi
+  echo "Ready to record: \`meet record <title>\`."
+}
+
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; }
+usage_of() {   # the usage lines of one command (its line + indented continuation lines)
+  usage | awk -v c="meet $1" 'index($0, "  " c) == 1 && (length($0) == length(c) + 2 || substr($0, length(c) + 3, 1) == " ") { p = 1; print; next }
+    p && /^                    / { print; next } { p = 0 }'
+}
+
+# `meet <command> -h|--help` shows that command's usage instead of running it
+for a in "${@:2}"; do
+  if [[ $a == -h || $a == --help ]]; then
+    h=$(usage_of "$1"); [[ -n $h ]] && echo "$h" || usage; exit 0
+  fi
+done
+
+case ${1:-} in
+  ""|-h|--help|help) usage; exit ;;
+  -V|--version|version) echo "meet $VERSION (tertulia)"; exit ;;
+  doctor) doctor_cmd; exit ;;
+esac
+init_store
+
+case ${1:-} in
+  record) shift ;;
+  stop) stop_recording user; exit ;;
+  watch) watch_calls; exit ;;
+  review) shift; review "$@"; exit ;;
+  summarize) shift; summarize_cmd "$@"; exit ;;
+  compact) shift; compact_cmd "$@"; exit ;;
+  kill) shift; kill_cmd "$@"; exit ;;
+  tail) tail_cmd; exit ;;
+  *) echo "meet: unknown command \"$1\" (recording needs \`meet record <title>\`)"; echo; usage; exit 1 ;;
+esac
+
+mode=manual title="" with="" agenda=""
+while (($#)); do
+  case $1 in
+    --auto) mode=auto title=$2; shift 2 ;;
+    --with) with=$2; shift 2 ;;
+    --agenda) agenda=$2; shift 2 ;;
+    -*) echo "meet record: unknown option $1"; exit 1 ;;
+    *) title=$1; shift ;;
+  esac
+done
+[[ -n $title ]] || { echo "meet record: a title is needed, e.g. \`meet record standup\`"; echo; usage; exit 1; }
+if line=$(recording); then echo "Already recording: $(tilde "${line#* * }")"; exit 1; fi
+need_recorder
+if [[ $summary == claude ]] && ! have claude; then
+  echo "claude not found: recording and transcribing only, no summary (MEET_SUMMARY=none hides this message)."
+  summary=none
+fi
+
+dir=$M/$(date +%F_%H%M)_$(slug "$title")
+[[ -e $dir ]] && dir+=-$(date +%S)
+mkdir -p "$dir" && cd "$dir"
+echo $$ > .busy; trap 'rm -f "$dir/.busy"' EXIT
+started_at=$(date -Iseconds)
+prompt=$(whisper_hints)
+[[ -n $prompt ]] && popts=(--prompt "$prompt")
+
+cat > notes.md <<EOF
+# $title
+- date: $(date '+%F %H:%M')
+- with: $with
+- agenda: $agenda
+
+## My notes
+
+EOF
+
+# Live mode: transcribe each finished chunk (a chunk is finished once the next one exists). A chunk whisper fails on
+# is noted in .chunks/failed and the loop goes on: the whole recording is transcribed again after the call.
+live_loop() {
+  local i=0 f next
+  while :; do
+    printf -v f '.chunks/%04d.wav' "$i"
+    printf -v next '.chunks/%04d.wav' "$((i + 1))"
+    if [[ -e $next || ( -e .chunks/done && -e $f ) ]]; then
+      if [[ -t 1 ]]; then transcribe "$f" $((i * chunk_s)) | tee -a transcript.txt || echo "$f" >> .chunks/failed
+      else transcribe "$f" $((i * chunk_s)) >> transcript.txt || echo "$f" >> .chunks/failed; fi
+      i=$((i + 1))
+    elif [[ -e .chunks/done ]] || ! kill -0 $$ 2>/dev/null; then   # done, or the recording process died
+      break
+    else
+      sleep 2
+    fi
+  done
+}
+
+echo "Recording \"$title\" → $(tilde "$dir")"
+echo "Type your notes in $(tilde "$dir")/notes.md · Ctrl+C or \`meet stop\` to stop"
+: > transcript.txt
+t=$EPOCHREALTIME
+stereo="[0:a]aformat=channel_layouts=mono,aresample=16000[me];[1:a]aformat=channel_layouts=mono,aresample=16000[them];[me][them]join=inputs=2:channel_layout=stereo"
+inputs=(-nostdin -loglevel error -f pulse -i default -f pulse -i @DEFAULT_MONITOR@)
+if [[ $live == 1 ]]; then
+  mkdir .chunks
+  live_loop & loop_pid=$!
+  ffmpeg "${inputs[@]}" -filter_complex "$stereo,asplit=2[full][live]" \
+    -map "[full]" audio.wav -map "[live]" -f segment -segment_time "$chunk_s" .chunks/%04d.wav &
+else
+  ffmpeg "${inputs[@]}" -filter_complex "$stereo" audio.wav &
+fi
+ff=$!
+# who's in the call, every 20 s while recording (the extension sees names joining and leaving)
+{ while kill -0 "$ff" 2>/dev/null; do browser_participants >> .participants.raw || true; sleep 20; done; } & part_pid=$!
+echo "$$ $mode $dir" > "$STATE"
+trap 'dismiss_call "$mode"; kill -INT $ff 2>/dev/null' INT   # Ctrl+C is a user stop too
+trap 'kill -INT $ff 2>/dev/null' TERM
+while kill -0 "$ff" 2>/dev/null; do wait "$ff" || true; done
+trap - INT TERM
+rm -f "$STATE"
+kill "$part_pid" 2>/dev/null || true
+self_name=$(sed -n 's/^self\t//p' .participants.raw 2>/dev/null | head -1)
+{ grep -v '^self' .participants.raw 2>/dev/null || true; } | clean_names > participants.txt
+[[ -s participants.txt ]] || rm -f participants.txt
+rm -f .participants.raw
+record_s=$(secs_since "$t")
+audio_s=$(ffprobe -v error -show_entries format=duration -of csv=p=0 audio.wav)
+
+echo "Finishing transcript…"
+t=$EPOCHREALTIME
+whole=1   # 0: whisper failed, so the transcript is partial and no summary is written from it
+if [[ $live == 1 ]]; then
+  touch .chunks/done
+  wait "$loop_pid" || touch .chunks/failed
+  if [[ -e .chunks/failed ]]; then
+    echo "Live transcription failed on part of the call: transcribing the whole recording…"
+    if transcribe audio.wav 0 > transcript.txt.tmp; then mv transcript.txt.tmp transcript.txt; else rm -f transcript.txt.tmp; whole=0; fi
+  fi
+  rm -rf .chunks
+else
+  transcribe audio.wav 0 > transcript.txt || whole=0
+fi
+if ((!whole)); then
+  mkdir -p .chunks   # marks the transcript as incomplete for `meet summarize`
+  echo "whisper failed (see $(tilde "$dir")/whisper.log): the transcript is incomplete and gets no summary."
+  echo "The audio is saved; \`meet summarize $(basename "$dir" | cut -d_ -f2)\` transcribes it again and writes the summary."
+fi
+transcribe_s=$(secs_since "$t")
+detected=$(sed -n 's/.*auto-detected language: \([a-z]*\).*/\1/p' whisper.log | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }')
+
+claude_json='null'
+if [[ $summary == claude && -s transcript.txt ]] && ((whole)); then
+  echo "Summarizing…"
+  claude_json=$(summarize_here) ||
+    { claude_json=null; echo "No summary: Claude failed (see above). The transcript is saved; \`meet summarize\` tries again."; }
+fi
+
+jq -n --arg title "$title" --arg started_at "$started_at" --arg lang "${detected:-$lang}" --arg mode "$mode" \
+  --arg self "${self_name:-}" --arg participants "$(participants_of)" \
+  --arg context "$([[ -f $M/.context/$context.txt ]] && echo "$context")" --argjson live "$([[ $live == 1 ]] && echo true || echo false)" \
+  --argjson audio_s "${audio_s:-0}" --argjson record_s "$record_s" --argjson transcribe_s "$transcribe_s" \
+  --argjson words "$(sed 's/^\[[^]]*\] [^:]*: //' transcript.txt | wc -w)" --argjson claude "$claude_json" \
+  '{title: $title, started_at: $started_at, mode: $mode, language: $lang, context: $context, live: $live,
+    audio_s: ($audio_s | floor), record_wall_s: $record_s, transcribe_after_stop_s: $transcribe_s,
+    transcript_words: $words, summary: $claude, self: $self,
+    participants: ($participants | split(", ") | map(select(. != "")))}' > meta.json.tmp
+mv meta.json.tmp meta.json
+
+jq -r '"audio \(.audio_s / 60 | floor)m\(.audio_s % 60)s · transcript +\(.transcribe_after_stop_s)s · \(.transcript_words) words"' meta.json |
+  { read -r l; [[ $claude_json != null ]] && l+=" · summary $(cost_line "$claude_json")"; echo "$l"; }
+compress_audio
+done_file=$([[ -s summary.md ]] && echo summary.md || echo transcript.txt)
+echo "Done: $(tilde "$dir")/$done_file"
+[[ -t 1 ]] || notify "Meeting notes ready" "$title — $dir/$done_file · \`meet review\` to fix it"
